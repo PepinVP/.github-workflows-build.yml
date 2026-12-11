@@ -1,0 +1,136 @@
+name: Build Virtual Camera Switcher Installer
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Download original application
+        uses: actions/checkout@v4
+        with:
+          repository: gnerd/virtualcameraswitcher
+          ref: main
+          path: upstream
+          persist-credentials: false
+      - name: Download Unity Capture license and source notices
+        uses: actions/checkout@v4
+        with:
+          repository: schellingb/UnityCapture
+          ref: master
+          path: unitycapture
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Bundle private Python runtime (no system Python installation)
+        run: |
+          @'
+          from pathlib import Path
+          import shutil, sys
+          src = Path(sys.base_prefix)
+          dst = Path('package/runtime')
+          dst.mkdir(parents=True, exist_ok=True)
+          for p in src.iterdir():
+              if p.is_file() and (p.suffix.lower() in ('.dll', '.exe') or p.name.lower().startswith(('license', 'notice'))):
+                  shutil.copy2(p, dst / p.name)
+          shutil.copytree(src / 'DLLs', dst / 'DLLs', dirs_exist_ok=True)
+          shutil.copytree(src / 'Lib', dst / 'Lib', ignore=shutil.ignore_patterns('site-packages', '__pycache__', '*.pyc', 'test', 'tests'), dirs_exist_ok=True)
+          (dst / 'Lib/site-packages').mkdir(exist_ok=True)
+          (dst / 'python312._pth').write_text('.\nDLLs\nLib\nLib/site-packages\nimport site\n', encoding='ascii')
+          '@ | Set-Content -Encoding utf8 bundle.py
+          python bundle.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install application dependencies into private runtime
+        run: |
+          python -m pip install --disable-pip-version-check --no-compile --target package/runtime/Lib/site-packages "mediapipe==0.10.32" "opencv-contrib-python==4.11.0.86" "numpy==1.26.4" "pyvirtualcam>=0.10,<1" "pystray>=0.19,<1" "Pillow>=10,<13" "pygrabber>=0.2,<1"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item upstream/src/virtual_camera_switcher package/runtime/Lib/site-packages/ -Recurse
+          $app = 'package/runtime/Lib/site-packages/virtual_camera_switcher'
+          Invoke-WebRequest 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task' -OutFile "$app/face_landmarker.task"
+          if (!(Test-Path upstream/filters/UnityCaptureFilter64.dll)) { throw 'Missing upstream Unity Capture filter' }
+          New-Item -ItemType Directory -Force package/filters,package/licenses | Out-Null
+          Copy-Item upstream/filters/UnityCaptureFilter64.dll package/filters/
+          Copy-Item upstream/LICENSE package/licenses/VirtualCameraSwitcher-LICENSE.txt
+          Copy-Item upstream/README.md package/Original-README.md
+          Copy-Item unitycapture/README.md package/licenses/UnityCapture-README.md
+          # Preserve the upstream filter source and notices with the build.
+          git -C unitycapture archive --format=zip --output="$env:GITHUB_WORKSPACE\package\licenses\UnityCapture-source.zip" HEAD Source
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Invoke-WebRequest 'https://www.apache.org/licenses/LICENSE-2.0.txt' -OutFile package/licenses/Apache-2.0.txt
+          git -C upstream rev-parse HEAD | Set-Content package/Upstream-revision.txt
+          python -m pip list --path package/runtime/Lib/site-packages --format=freeze | Set-Content package/Dependency-versions.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          @'
+          from virtual_camera_switcher.main import interactive_setup
+          interactive_setup()
+          '@ | Set-Content -Encoding utf8 package/ConfigureCameras.py
+          @'
+          from virtual_camera_switcher.main import main_gui
+          main_gui()
+          '@ | Set-Content -Encoding utf8 package/StartSwitcher.pyw
+          @'
+          1. Close Zoom and other apps that use the webcams.
+          2. Open Configure Cameras from the Start menu. Enter the two physical camera indices separated by a comma. Do not choose the virtual camera. Press Enter for the default virtual camera name.
+          3. Open Virtual Camera Switcher from the Start menu. Find the tray icon near the Windows clock (including hidden icons).
+          4. Open Zoom and choose Unity Video Capture as the camera. Keep the Zoom microphone unchanged.
+          5. Right-click the tray icon and calibrate each camera while facing it. Turn your head to test automatic switching.
+          6. To stop, right-click the tray icon and choose Quit. To reconfigure, quit first.
+          This is an unofficial package of gnerd/virtualcameraswitcher. It requires administrator approval for installation of the virtual camera filter. No separate Python or OBS installation is required.
+          '@ | Set-Content -Encoding utf8 package/START-HERE.txt
+      - name: Test bundled Python and face model
+        run: |
+          & ./package/runtime/python.exe -c "import cv2, numpy as np, pyvirtualcam, pystray; from virtual_camera_switcher.main import main_gui; from virtual_camera_switcher.gaze import GazeDetector; d=GazeDetector(); d.detect_yaw(np.zeros((240,320,3), dtype=np.uint8)); d.close(); print('Runtime and face model test passed')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Create Windows installer
+        run: |
+          @'
+          [Setup]
+          AppId=VirtualCameraSwitcher.Unofficial
+          AppName=Virtual Camera Switcher
+          AppVersion=1.0.0
+          AppPublisher=Unofficial package of gnerd/virtualcameraswitcher
+          DefaultDirName={autopf}\VirtualCameraSwitcher
+          DefaultGroupName=Virtual Camera Switcher
+          PrivilegesRequired=admin
+          ArchitecturesAllowed=x64compatible
+          ArchitecturesInstallIn64BitMode=x64compatible
+          OutputDir=installer
+          OutputBaseFilename=VirtualCameraSwitcher-Setup
+          Compression=lzma2
+          SolidCompression=yes
+          WizardStyle=modern
+          UninstallDisplayIcon={app}\runtime\pythonw.exe
+          [Files]
+          Source: "package\*"; DestDir: "{app}"; Excludes: "filters\UnityCaptureFilter64.dll"; Flags: ignoreversion recursesubdirs createallsubdirs
+          Source: "package\filters\UnityCaptureFilter64.dll"; DestDir: "{app}\filters"; Flags: ignoreversion regserver 64bit
+          [Icons]
+          Name: "{group}\Configure Cameras"; Filename: "{app}\runtime\python.exe"; Parameters: """{app}\ConfigureCameras.py"""; WorkingDir: "{app}"
+          Name: "{group}\Virtual Camera Switcher"; Filename: "{app}\runtime\pythonw.exe"; Parameters: """{app}\StartSwitcher.pyw"""; WorkingDir: "{app}"
+          Name: "{group}\Instructions"; Filename: "{app}\START-HERE.txt"
+          Name: "{commondesktop}\Virtual Camera Switcher"; Filename: "{app}\runtime\pythonw.exe"; Parameters: """{app}\StartSwitcher.pyw"""; WorkingDir: "{app}"
+          [Run]
+          Filename: "{app}\runtime\python.exe"; Parameters: """{app}\ConfigureCameras.py"""; WorkingDir: "{app}"; Description: "Configure cameras now"; Flags: postinstall nowait skipifsilent runasoriginaluser
+          '@ | Set-Content -Encoding utf8 Setup.iss
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          & $iscc Setup.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path installer/VirtualCameraSwitcher-Setup.exe)) { throw 'Missing installer' }
+          Get-FileHash installer/VirtualCameraSwitcher-Setup.exe -Algorithm SHA256 | Format-List | Out-File installer/SHA256.txt
+          Copy-Item package/Upstream-revision.txt,package/Dependency-versions.txt,package/START-HERE.txt installer/
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: VirtualCameraSwitcher-Installer
+          path: installer/
+          if-no-files-found: error
